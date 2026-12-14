@@ -303,12 +303,21 @@ class Engine:
     _rebuild_requested = False
 
     def _run(self) -> None:
-        try:
-            self._load_model()
-        except Exception as exc:
-            log.exception("Model failed to load")
-            self._set_status(state="error", message=f"Could not load the search model: {exc}")
-            return
+        for attempt in range(6):
+            try:
+                self._load_model()
+                break
+            except sqlite3.OperationalError as exc:
+                # Usually the previous copy of the app still closing the index: wait and try again.
+                if "locked" not in str(exc).lower() or attempt == 5 or self._stopping.wait(10):
+                    log.exception("Could not open the index")
+                    self._set_status(state="error", message=f"Could not open the index: {exc}")
+                    return
+                log.warning("Index is locked (%s); trying again", exc)
+            except Exception as exc:
+                log.exception("Model failed to load")
+                self._set_status(state="error", message=f"Could not load the search model: {exc}")
+                return
         self._sync_requested.set()
         while not self._stopping.is_set():
             if self._sync_requested.is_set():
@@ -330,12 +339,17 @@ class Engine:
         self._open_index()
 
     def _open_index(self) -> None:
-        """Check the index opens cleanly; a corrupt one is set aside and started fresh."""
+        """Open the index; one that won't open is set aside and started fresh.
+
+        There is no full integrity check here: on a large index it reads every page and
+        held up searching for minutes at each start. Damage found later, by the indexer or
+        a search, is repaired the same way (see _report_damage and _sync_once).
+        """
+        self._set_status(state="starting", message="Opening the index")
         try:
             store = Store(self.db_path, self._embedder.name, self._embedder.dim, reset_if_model_changed=True)
             try:
-                if store.db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                    raise sqlite3.DatabaseError("database disk image is malformed (quick_check)")
+                store.tidy_once()
             finally:
                 store.close()
         except sqlite3.DatabaseError as exc:
