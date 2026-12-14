@@ -206,9 +206,11 @@ def test_old_verse_rows_are_dropped(tmp_path, embedder):
     sync(s, embedder, [Collection("D", [str(tmp_path / "d")])])
     fid = s.db.execute("SELECT id FROM files").fetchone()[0]
     s.db.execute("INSERT INTO links VALUES (?, 'verse', 'verse:Job|5', 'Job 5:6', 'paragraph 1', '')", (fid,))
+    s.db.execute("DELETE FROM meta WHERE key = 'tidied'")  # as an index from an older version
     s.db.commit()
     s.close()
     s = Store(path, embedder.name, embedder.dim)
+    s.tidy_once()  # the engine runs this as it opens the index
     assert [r.kind for r in s.links_from(fid)] == ["link"]
     assert s.stats()["files"] == 1  # kept, no re-index needed
     s.close()

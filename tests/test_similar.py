@@ -107,10 +107,13 @@ def test_old_index_gets_document_vectors(tmp_path, embedder, docs):
     s = Store(path, embedder.name, embedder.dim)
     sync(s, embedder, cols(docs))
     s.db.execute("DELETE FROM doc_vectors")
+    s.db.execute("DELETE FROM meta WHERE key = 'tidied'")  # as an index from an older version
     s.db.commit()
     s.close()
     s = Store(path, embedder.name, embedder.dim)
     try:
+        assert s.db.execute("SELECT COUNT(*) FROM doc_vectors").fetchone()[0] == 0  # not on every open
+        s.tidy_once()
         with_chunks = s.db.execute("SELECT COUNT(DISTINCT file_id) FROM chunks").fetchone()[0]
         assert s.db.execute("SELECT COUNT(*) FROM doc_vectors").fetchone()[0] == with_chunks > 0
     finally:
@@ -124,3 +127,17 @@ def test_removed_file_drops_its_document_vector(store, embedder, docs):
     os.remove(docs / "Notes" / "taxes.txt")
     sync(store, embedder, c)
     assert store.db.execute("SELECT COUNT(*) FROM doc_vectors").fetchone()[0] == before - 1
+
+
+def test_tidy_runs_once(tmp_path, embedder, docs):
+    path = str(tmp_path / "idx.db")
+    s = Store(path, embedder.name, embedder.dim)
+    try:
+        sync(s, embedder, cols(docs))
+        s.tidy_once()
+        s.db.execute("DELETE FROM doc_vectors")
+        s.db.commit()
+        s.tidy_once()  # already tidied: the whole-table scan doesn't run again
+        assert s.db.execute("SELECT COUNT(*) FROM doc_vectors").fetchone()[0] == 0
+    finally:
+        s.close()

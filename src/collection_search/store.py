@@ -20,6 +20,7 @@ import sqlite_vec
 from .chunking import Chunk
 
 SCHEMA_VERSION = 2  # 2: chunk headings and the links table
+TIDY_VERSION = 1  # bump to run Store.tidy_once again on every index
 
 
 @dataclass(frozen=True)
@@ -63,7 +64,9 @@ class Store:
     def __init__(self, path: str, model_name: str, dim: int, reset_if_model_changed: bool = False):
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        self.db = sqlite3.connect(path, check_same_thread=False)
+        # Wait up to 30 s for a lock (an app that is still closing may hold the file) instead
+        # of SQLite's default 5 s, which once left the app unable to open its index.
+        self.db = sqlite3.connect(path, check_same_thread=False, timeout=30)
         try:
             self._open(model_name, dim, reset_if_model_changed)
         except BaseException:
@@ -78,7 +81,6 @@ class Store:
         self.db.execute("PRAGMA foreign_keys=ON")
         self._upgrade_schema()
         self._create_schema()
-        self._drop_old_link_kinds()
         try:
             self._check_model(model_name, dim)
         except ModelMismatch:
@@ -86,7 +88,20 @@ class Store:
                 raise
             self.reset(model_name, dim)
         self.dim = dim
+
+    def tidy_once(self) -> None:
+        """One-off clean-ups of indexes from older versions, recorded in meta so they run once.
+
+        Each one reads whole tables (half a minute on a 12 GB index), so it runs at most once
+        per index, at startup, and not every time a thread opens the index.
+        """
+        done = self.db.execute("SELECT value FROM meta WHERE key = 'tidied'").fetchone()
+        if done and done[0] == str(TIDY_VERSION):
+            return
+        self._drop_old_link_kinds()
         self._backfill_doc_vectors()
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('tidied', ?)", (str(TIDY_VERSION),))
 
     def close(self) -> None:
         self.db.close()
@@ -205,7 +220,8 @@ class Store:
             self.db.execute("DELETE FROM meta")
             self.db.executemany(
                 "INSERT INTO meta(key, value) VALUES (?, ?)",
-                [("schema", str(SCHEMA_VERSION)), ("model", model_name), ("dim", str(dim))],
+                [("schema", str(SCHEMA_VERSION)), ("model", model_name), ("dim", str(dim)),
+                 ("tidied", str(TIDY_VERSION))],  # an empty index has nothing old to tidy
             )
         self.dim = dim
 
